@@ -170,6 +170,14 @@ class PriceTable:
         if model == "":
             return None
 
+        # ★ 先按完整型号精确匹配（单价表里直接写了“919下巴”这种整名行时也能查到）
+        key = _norm_key(model)
+        if key in self.data:
+            base_price = self.data[key]["base"]
+            if base_price is not None:
+                return base_price
+
+        # 再按“基型号 + 后缀”匹配（单价表里是 919 行、后面写“下巴 0.35”时用）
         for suf in SUFFIXES:
             if model.endswith(suf):
                 base = model[:-len(suf)]
@@ -180,7 +188,4 @@ class PriceTable:
                         return suffix_dict[suf]
                 return None
 
-        key = _norm_key(model)
-        if key in self.data:
-            return self.data[key]["base"]
         return None

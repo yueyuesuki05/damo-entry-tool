@@ -24,7 +24,7 @@ class EntryManager:
         self.price_table = price_table
         self.undo_stack = []
         self.redo_stack = []
-        self._model_cache = {}  # 缓存 {sheet_name: {model: col_idx}}
+        self._model_cache = {}  # 缓存 {(工作簿, sheet): {model: col_idx}}，防跨工作簿串列
 
     def _is_ganmo(self, wb_name):
         return "干磨" in wb_name
@@ -310,10 +310,11 @@ class EntryManager:
         model_norm = normalize_model(model)
 
         # === 开启缓存与静默 ===
-        if sheet_name not in self._model_cache:
-            self._model_cache[sheet_name] = {}
+        cache_key = (wb_name, sheet_name)
+        if cache_key not in self._model_cache:
+            self._model_cache[cache_key] = {}
 
-        cached_col = self._model_cache[sheet_name].get(model_norm, 0)
+        cached_col = self._model_cache[cache_key].get(model_norm, 0)
         if cached_col:
             col = cached_col
         else:
@@ -370,7 +371,7 @@ class EntryManager:
                 model_norm = display_name
 
                 # 新插入了列，清空当前 sheet 的缓存，下次重新读
-                self._model_cache[sheet_name].clear()
+                self._model_cache[cache_key].clear()
 
             # --- 填入数据 ---
             old_value = self.conn.read_cell(sh, row, col)
@@ -385,7 +386,7 @@ class EntryManager:
             self.conn.write_cell(sh, row, col, current_new_val)
 
             # 记录入缓存
-            self._model_cache[sheet_name][model_norm] = col
+            self._model_cache[cache_key][model_norm] = col
 
             price_msg = ""
             if self._is_ganmo(wb_name):
@@ -478,42 +479,74 @@ class EntryManager:
         if not self.undo_stack:
             return False, "没有可撤回的操作。"
 
-        item = self.undo_stack.pop()
-        wb = self.conn.get_active_workbook()
+        item = self.undo_stack[-1]
+        wb = None
+        try:
+            wb = self.conn.app.Workbooks(item.get("wb_name", ""))
+        except Exception:
+            wb = None
         if wb is None:
-            return False, "未检测到活动工作簿。"
+            wb = self.conn.get_active_workbook()
+        if wb is None:
+            return False, "撤回失败：找不到原来的工作簿（可能已关闭）。"
+        try:
+            wb_name = wb.Name
+        except Exception:
+            wb_name = item.get("wb_name", "")
 
         try:
             sh = wb.Sheets(item["sheet_name"])
             if item["inserted"]:
+                name = item.get("extra", {}).get("display_name", "")
+                cur = sh.Cells(ROW_HEADER, item["col"]).Value
+                if name and cur is not None and str(cur).strip() != "" and not self._header_equal(cur, name):
+                    return False, (f"撤回失败：第 {item['col']} 列的型号已不是 {name}（现在是 {cur}），"
+                                   f"为避免删错列已停止。")
                 sh.Columns(item["col"]).Delete()
             else:
-                sh.Cells(item["row"], item["col"]).Value = item["old_value"]
+                old = item.get("old_value")
+                if old is None or (isinstance(old, str) and old.strip() == ""):
+                    sh.Cells(item["row"], item["col"]).ClearContents()
+                else:
+                    sh.Cells(item["row"], item["col"]).Value = old
 
-            self._update_total(sh, wb.Name)
+            self._update_total(sh, wb_name)
             self._safe_save(wb)
+            try:
+                self._model_cache.clear()
+            except Exception:
+                pass
 
+            self.undo_stack.pop()
             self.redo_stack.append(item)
-            return True, "已撤回上一步操作。"
+            return True, f"已撤回上一步操作（{wb_name}）。"
         except Exception as e:
-            self.undo_stack.append(item)
             return False, f"撤回失败：{e}"
 
     def redo(self):
         if not self.redo_stack:
             return False, "没有可重做的操作。"
 
-        item = self.redo_stack.pop()
-        wb = self.conn.get_active_workbook()
+        item = self.redo_stack[-1]
+        wb = None
+        try:
+            wb = self.conn.app.Workbooks(item.get("wb_name", ""))
+        except Exception:
+            wb = None
         if wb is None:
-            return False, "未检测到活动工作簿。"
+            wb = self.conn.get_active_workbook()
+        if wb is None:
+            return False, "重做失败：找不到原来的工作簿（可能已关闭）。"
+        try:
+            wb_name = wb.Name
+        except Exception:
+            wb_name = item.get("wb_name", "")
 
         try:
             sh = wb.Sheets(item["sheet_name"])
             if item["inserted"]:
                 ok = self.conn.insert_column(sh, item["col"])
                 if not ok:
-                    self.redo_stack.append(item)
                     return False, "WPS拒绝插入列，重做失败。"
 
                 display_name = item.get("extra", {}).get("display_name", "")
@@ -523,24 +556,28 @@ class EntryManager:
 
                     col_letter = self._col_letter(item["col"])
                     self.conn.write_formula(sh, ROW_SUM, item["col"], f"=SUM({col_letter}{ROW_START}:{col_letter}{ROW_END})")
-                    if self._is_ganmo(wb.Name) and display_name not in ("时间", "样品"):
+                    if self._is_ganmo(wb_name) and display_name not in ("时间", "样品"):
                         self.conn.write_formula(sh, ROW_AMOUNT, item["col"], f"={col_letter}{ROW_SUM}*{col_letter}{ROW_PRICE}")
 
                 sh.Cells(item["row"], item["col"]).Value = item["new_value"]
             else:
                 sh.Cells(item["row"], item["col"]).Value = item["new_value"]
 
-            self._update_total(sh, wb.Name)
+            self._update_total(sh, wb_name)
             self._safe_save(wb)
+            try:
+                self._model_cache.clear()
+            except Exception:
+                pass
 
+            self.redo_stack.pop()
             self.undo_stack.append(item)
-            return True, f"已重做录入操作。"
+            return True, f"已重做录入操作（{wb_name}）。"
         except Exception as e:
-            self.redo_stack.append(item)
             return False, f"重做失败：{e}"
 
     def clear_day_data(self, sheet_names, day):
-        """清空指定人员、指定日期的所有工序数据"""
+        """清空指定人员、指定日期的所有型号数据（第 2 列到最后一列）。"""
         wb = self.conn.get_active_workbook()
         if wb is None:
             return False, "未检测到活动工作簿。"
@@ -562,12 +599,19 @@ class EntryManager:
 
         try:
             for sname in sheet_names:
-                sh = self.conn.get_sheet(sname)
+                try:
+                    sh = wb.Sheets(sname)
+                except Exception:
+                    continue
                 if sh is None:
                     continue
 
                 try:
-                    rng = sh.Range(sh.Cells(row, 5), sh.Cells(row, 12))
+                    last_col = self.conn.scan_last_model_col(sh)
+                    if last_col < 2:
+                        continue
+                    rng = sh.Range(sh.Cells(row, 2), sh.Cells(row, last_col))
+
                     has_data = False
                     vals = rng.Value
                     if vals:
@@ -577,9 +621,18 @@ class EntryManager:
                             if not isinstance(r_val, tuple):
                                 r_val = (r_val,)
                             for v in r_val:
-                                if v is not None and str(v).strip() != "" and str(v) != "0":
-                                    has_data = True
-                                    break
+                                if v is None:
+                                    continue
+                                s = str(v).strip()
+                                if s == "":
+                                    continue
+                                try:
+                                    if abs(float(s)) < 1e-9:
+                                        continue
+                                except (ValueError, TypeError):
+                                    pass
+                                has_data = True
+                                break
                             if has_data:
                                 break
 
@@ -589,6 +642,11 @@ class EntryManager:
                         cleared_count += 1
                 except Exception as e:
                     print(f"清空 {sname} 失败: {e}")
+
+            try:
+                self._model_cache.clear()
+            except Exception:
+                pass
 
             if cleared_count > 0:
                 self._safe_save(wb)
@@ -600,17 +658,23 @@ class EntryManager:
                 pass
 
     def replace_model_name(self, old_model, new_model):
-        """批量替换工作簿中所有 Sheet 的第2行型号名（强制大写）"""
+        """批量替换工作簿中所有 Sheet 第2行的型号名（只做“完全匹配”，防误伤）。"""
         wb = self.conn.get_active_workbook()
         if wb is None:
             return False, "未检测到活动工作簿。"
 
-        old_model = str(old_model).strip().upper()
-        new_model = str(new_model).strip().upper()
-        if not old_model or not new_model:
+        old_raw = str(old_model).strip()
+        new_raw = str(new_model).strip()
+        if not old_raw or not new_raw:
+            return False, "型号不能为空。"
+
+        old_norm = normalize_model(old_raw)
+        new_norm = normalize_model(new_raw)
+        if not old_norm or not new_norm:
             return False, "型号不能为空。"
 
         replaced_count = 0
+        dup_sheets = []
 
         try:
             self.conn.app.ScreenUpdating = False
@@ -629,31 +693,55 @@ class EntryManager:
                     if last_col < 2:
                         continue
 
-                    rng = sh.Range(sh.Cells(ROW_HEADER, 2), sh.Cells(ROW_HEADER, last_col))
-                    headers = rng.Value
-                    if not headers:
-                        continue
-                    if not isinstance(headers, tuple):
-                        headers = ((headers,),)
+                    n_cols = last_col - 1
+                    headers = self._read_grid(
+                        sh.Range(sh.Cells(ROW_HEADER, 2), sh.Cells(ROW_HEADER, last_col)), 1, n_cols)[0]
 
-                    row_vals = headers[0]
-                    for i, h in enumerate(row_vals):
-                        if h is None:
+                    names = []
+                    for h in headers:
+                        names.append("" if h is None else str(h).strip())
+
+                    targets = []
+                    for i, h in enumerate(names):
+                        if not h:
                             continue
-                        h_str = str(h).strip()
-                        h_upper = h_str.upper()
+                        if normalize_model(h) == old_norm:
+                            targets.append(i)
+                    if not targets:
+                        continue
 
-                        if h_upper == old_model or (len(old_model) > 1 and old_model in h_upper):
-                            col_idx = 2 + i
-                            new_val = re.sub(re.escape(old_model), new_model, h_str, flags=re.IGNORECASE)
-                            sh.Cells(ROW_HEADER, col_idx).Value = new_val
-                            replaced_count += 1
+                    # 如果目标型号已经存在（另一列），就不替换，避免出现两列同型号
+                    exists = False
+                    for j, h in enumerate(names):
+                        if not h or j in targets:
+                            continue
+                        if normalize_model(h) == new_norm:
+                            exists = True
+                            break
+                    if exists:
+                        dup_sheets.append(sname)
+                        continue
+
+                    for i in targets:
+                        col_idx = 2 + i
+                        self.conn.set_header_text_format(sh, col_idx)
+                        sh.Cells(ROW_HEADER, col_idx).Value = new_raw
+                        replaced_count += 1
                 except Exception as e:
                     print(f"替换 {sname} 失败: {e}")
 
+            try:
+                self._model_cache.clear()
+            except Exception:
+                pass
+
             if replaced_count > 0:
                 self._safe_save(wb)
-            return True, f"共替换了 {replaced_count} 处表头型号（已转为大写）。"
+
+            msg = f"共替换了 {replaced_count} 处表头型号。"
+            if dup_sheets:
+                msg += f"\n以下表里已经有「{new_raw}」，为避免重复已跳过：{'、'.join(dup_sheets)}"
+            return True, msg
         finally:
             try:
                 self.conn.app.ScreenUpdating = True
@@ -664,13 +752,57 @@ class EntryManager:
         wb = self.conn.get_active_workbook()
         if wb is None:
             return False, "未检测到活动工作簿。"
-        for sh in wb.Sheets:
-            if sh.Name == name:
-                return False, f"已存在同名 sheet：{name}"
 
-        count = wb.Sheets.Count
-        new_sh = wb.Sheets.Add(After=wb.Sheets(count))
-        new_sh.Name = name
+        name = str(name).strip()
+        if not name:
+            return False, "姓名不能为空。"
+        if len(name) > 31:
+            return False, "姓名太长（Excel 工作表名最多 31 个字符）。"
+        for bad in '[]:*?/\\':
+            if bad in name:
+                return False, f"姓名里不能包含 {bad} 这类字符。"
+
+        try:
+            for sh in wb.Sheets:
+                if str(sh.Name).strip().upper() == name.upper():
+                    return False, f"已存在同名 sheet：{sh.Name}"
+        except Exception:
+            pass
+
+        pos_desc = ""
+        try:
+            # 新表插在“你当前所在的那张表”后面；如果当前是“合计”，就插到合计前面
+            anchor = None
+            try:
+                act = self.conn.get_active_sheet()
+                if act is not None:
+                    try:
+                        if str(act.Parent.Name) == str(wb.Name):
+                            anchor = act
+                    except Exception:
+                        anchor = None
+            except Exception:
+                anchor = None
+
+            summary_sh = None
+            try:
+                summary_sh = wb.Sheets("合计")
+            except Exception:
+                summary_sh = None
+
+            if anchor is not None:
+                # 和 WPS/Excel 默认一致：插在“你当前所在的那张表”前面
+                new_sh = wb.Sheets.Add(Before=anchor)
+                pos_desc = f"插在「{anchor.Name}」前面"
+            elif summary_sh is not None:
+                new_sh = wb.Sheets.Add(Before=summary_sh)
+                pos_desc = "插在「合计」前面"
+            else:
+                new_sh = wb.Sheets.Add(After=wb.Sheets(wb.Sheets.Count))
+                pos_desc = "插在最后"
+            new_sh.Name = name
+        except Exception as e:
+            return False, f"新增人员失败：{e}"
 
         xlCenter = -4108
         xlContinuous = 1
@@ -717,48 +849,133 @@ class EntryManager:
         except Exception as e:
             print("设置边框失败:", e)
 
+        try:
+            self._model_cache.clear()
+        except Exception:
+            pass
+
         self._safe_save(wb)
-        return True, f"已新增人员：{name}"
+        return True, f"已新增人员：{name}（{pos_desc}）"
 
-    # ---------- 清理空列 ----------
-    def clean_empty_columns_all(self):
-        wb = self.conn.get_active_workbook()
+    # ---------- 清理空列（安全版：只按 3~33 行真实数据判断） ----------
+    PROTECTED_HEADERS = ("时间", "样品")
+
+    # 只处理这些“打磨类产量表”，并且排除其它部门的表
+    DAMO_NAME_KEYS = ("干磨", "水磨", "抛光", "喷砂", "修帽子", "自动打磨", "打磨")
+    DAMO_NAME_EXCLUDES = ("底漆", "退打磨", "水贴", "排单", "小组", "考勤", "成本", "报表")
+
+    def is_damo_workbook_name(self, name):
+        s = str(name or "")
+        return any(k in s for k in self.DAMO_NAME_KEYS) and not any(x in s for x in self.DAMO_NAME_EXCLUDES)
+
+    def _read_grid(self, rng, n_rows, n_cols):
+        """把 COM 的 Range.Value 统一成二维列表（行 × 列），兼容单行/单列。"""
+        vals = rng.Value
+        if n_rows == 1 and n_cols == 1:
+            return [[vals]]
+        if n_rows == 1:
+            if not isinstance(vals, tuple):
+                return [[vals]]
+            if vals and isinstance(vals[0], tuple):
+                return [list(vals[0])]
+            return [list(vals)]
+        if n_cols == 1:
+            if not isinstance(vals, tuple):
+                return [[vals]]
+            out = []
+            for v in vals:
+                out.append(list(v) if isinstance(v, tuple) else [v])
+            return out
+        if not isinstance(vals, tuple):
+            return [[vals]]
+        out = []
+        for row in vals:
+            out.append(list(row) if isinstance(row, tuple) else [row])
+        return out
+
+    def _header_equal(self, a, b):
+        """表头比较：忽略空格/大小写，数字按数值比较（"635" 与 635 视为相同）。"""
+        if a is None or b is None:
+            return False
+        sa = str(a).strip()
+        sb = str(b).strip()
+        if sa == sb or sa.upper() == sb.upper():
+            return True
+        try:
+            return abs(float(sa) - float(sb)) < 1e-9
+        except (ValueError, TypeError):
+            return False
+
+    def sheet_is_damo_layout(self, sh):
+        """判断一个 sheet 是不是“打磨类”表：
+        A2 单元格是“日期”，并且 A3~A33 是 1~31 的日号。
+        读取失败时重试两次（WPS 忙的时候 COM 会临时拒绝读取）。
+        """
+        for _ in range(3):
+            try:
+                a2 = sh.Cells(2, 1).Value
+                a2_ok = re.sub(r"\s+", "", str(a2)) == "日期"
+                grid = self._read_grid(sh.Range(sh.Cells(3, 1), sh.Cells(33, 1)), 31, 1)
+                nums = 0
+                for row in grid:
+                    for v in row:
+                        try:
+                            n = int(float(v))
+                        except (ValueError, TypeError):
+                            continue
+                        if 1 <= n <= 31:
+                            nums += 1
+                if nums < 25:
+                    return False
+                if a2_ok:
+                    return True
+                # A2 是空白/合并单元格时的兜底：有日号 + 有型号表头也认
+                try:
+                    return self.conn.scan_last_model_col(sh) >= 2
+                except Exception:
+                    return False
+            except Exception as e:
+                print("读取表结构失败，重试:", e)
+                try:
+                    self.conn.app.ScreenUpdating = True
+                except Exception:
+                    pass
+        return False
+
+    def scan_empty_columns(self, wb=None):
+        """扫描一本工作簿，把“空列”分成两类：
+          items        —— 该表有其他数据，这些列 3~33 行完全没数据（正常要清理）
+          empty_items  —— 这张表整月一条数据都没有，这些列虽然空，但默认不动
+          empty_sheets —— 整月没有数据的表名
+        返回 (info, err)，info = {"items", "empty_items", "empty_sheets", "sheets"}
+        """
+        info = {"items": [], "empty_items": [], "empty_sheets": [], "sheets": 0}
         if wb is None:
-            return [], "未检测到活动工作簿。"
+            wb = self.conn.get_active_workbook()
+        if wb is None:
+            return info, "未获取到活动工作簿"
 
-        result = []
+        try:
+            self.conn.app.CalculateFull()
+        except Exception:
+            pass
 
         try:
             self.conn.app.ScreenUpdating = False
-        except Exception:
-            pass
-        try:
-            self.conn.app.Calculation = -4135
-        except Exception:
-            pass
-        try:
             self.conn.app.EnableEvents = False
-        except Exception:
-            pass
-        try:
             self.conn.app.DisplayAlerts = False
         except Exception:
             pass
 
         try:
-            sheet_names = []
             for sh in wb.Sheets:
                 try:
-                    n = sh.Name
+                    sheet_name = sh.Name
                 except Exception:
                     continue
-                if n == "合计":
+                if sheet_name == "合计":
                     continue
-                sheet_names.append(n)
-
-            for sheet_name in sheet_names:
-                sh = self.conn.get_sheet(sheet_name)
-                if sh is None:
+                if not self.sheet_is_damo_layout(sh):
                     continue
 
                 try:
@@ -768,59 +985,63 @@ class EntryManager:
                 if last_col < 2:
                     continue
 
-                is_ganmo = self._is_ganmo(wb.Name)
-                check_row = ROW_AMOUNT if is_ganmo else ROW_SUM
-
+                n_cols = last_col - 1
                 try:
-                    rng_h = sh.Range(sh.Cells(ROW_HEADER, 2), sh.Cells(ROW_HEADER, last_col))
-                    rng_v = sh.Range(sh.Cells(check_row, 2), sh.Cells(check_row, last_col))
-                    headers = rng_h.Value
-                    values = rng_v.Value
-
-                    if not isinstance(headers, tuple):
-                        headers = (headers,)
-                    if not isinstance(values, tuple):
-                        values = (values,)
-                    if headers and isinstance(headers[0], tuple):
-                        headers = headers[0]
-                    if values and isinstance(values[0], tuple):
-                        values = values[0]
+                    headers = self._read_grid(
+                        sh.Range(sh.Cells(2, 2), sh.Cells(2, last_col)), 1, n_cols)[0]
+                    data_rows = self._read_grid(
+                        sh.Range(sh.Cells(3, 2), sh.Cells(33, last_col)), 31, n_cols)
                 except Exception as e:
                     print(f"读 {sheet_name} 失败:", e)
                     continue
 
-                for i, (h, v) in enumerate(zip(headers, values)):
+                info["sheets"] += 1
+                has_data = [False] * n_cols
+                for row in data_rows:
+                    for i, v in enumerate(row):
+                        if i >= n_cols:
+                            break
+                        if v is None:
+                            continue
+                        if isinstance(v, str):
+                            if v.strip() != "":
+                                has_data[i] = True
+                            continue
+                        try:
+                            f = float(v)
+                        except (ValueError, TypeError):
+                            has_data[i] = True
+                            continue
+                        if abs(f) > 1e-9:
+                            has_data[i] = True
+
+                candidates = []
+                for i, h in enumerate(headers):
                     if h is None:
                         continue
                     name = str(h).strip()
                     if name == "":
                         continue
+                    if name in self.PROTECTED_HEADERS:
+                        continue
+                    if has_data[i]:
+                        continue
+                    candidates.append({
+                        "sheet": sheet_name,
+                        "col": 2 + i,
+                        "name": name,
+                    })
 
-                    is_zero = False
-                    if v is None:
-                        is_zero = True
-                    else:
-                        try:
-                            if abs(float(v)) < 0.0001:
-                                is_zero = True
-                        except (ValueError, TypeError):
-                            continue
-
-                    if is_zero:
-                        result.append({
-                            "sheet": sheet_name,
-                            "col": 2 + i,
-                            "name": name,
-                        })
+                if any(has_data):
+                    info["items"].extend(candidates)
+                else:
+                    info["empty_sheets"].append(sheet_name)
+                    info["empty_items"].extend(candidates)
         except Exception as e:
-            return [], f"扫描失败：{e}"
+            return info, f"扫描失败：{e}"
         finally:
             try:
                 self.conn.app.ScreenUpdating = True
-            except Exception:
-                pass
-            try:
-                self.conn.app.Calculation = -4105
             except Exception:
                 pass
             try:
@@ -831,37 +1052,95 @@ class EntryManager:
                 self.conn.app.DisplayAlerts = True
             except Exception:
                 pass
+            try:
+                self.conn.app.Calculation = -4105
+            except Exception:
+                pass
 
-        return result, ""
+        return info, ""
 
-    def do_delete_columns_batch(self, items):
-        wb = self.conn.get_active_workbook()
+    def clean_empty_columns_all(self, wb=None):
+        """兼容旧接口：只返回“有数据的表里的空列”。"""
+        info, err = self.scan_empty_columns(wb)
+        return info["items"], err
+
+    def do_delete_columns_batch(self, wb=None, items=None):
+        """按 items 删除列。
+
+        ★ 本方法不负责保存文件：删完就停，留给用户在 WPS 里检查；
+          确认无误后用户自己按 Ctrl+S；如果删错了，关闭文件不保存即可恢复。
+        """
         if wb is None:
-            return False, "未检测到活动工作簿。"
+            wb = self.conn.get_active_workbook()
+        if wb is None:
+            return False, "未获取到活动工作簿"
+
+        items = [it for it in (items or []) if int(it.get("col", 0)) > 1]
+        if not items:
+            return False, "没有要删除的列"
 
         grouped = {}
         for it in items:
-            grouped.setdefault(it["sheet"], []).append(it["col"])
+            grouped.setdefault(it["sheet"], []).append((int(it["col"]), str(it.get("name", ""))))
 
         deleted_total = 0
+        skipped = []
+
+        try:
+            self.conn.app.ScreenUpdating = False
+            self.conn.app.DisplayAlerts = False
+        except Exception:
+            pass
+
         try:
             for sheet_name, cols in grouped.items():
-                sh = self.conn.get_sheet(sheet_name)
-                if sh is None:
+                try:
+                    sh = wb.Sheets(sheet_name)
+                except Exception:
+                    skipped.append(sheet_name)
                     continue
-                for c in sorted(cols, reverse=True):
+                if not self.sheet_is_damo_layout(sh):
+                    skipped.append(sheet_name)
+                    continue
+                for c, name in sorted(set(cols), key=lambda x: x[0], reverse=True):
+                    try:
+                        cur = sh.Cells(2, c).Value
+                    except Exception:
+                        cur = None
+                    if name and not self._header_equal(cur, name):
+                        print(f"跳过 {sheet_name} 第 {c} 列：表头已变成 {cur!r}（原 {name!r}）")
+                        continue
                     try:
                         sh.Columns(c).Delete()
                         deleted_total += 1
                     except Exception as e:
                         print(f"删除 {sheet_name} 第 {c} 列失败:", e)
 
-                self._update_total(sh, wb.Name)
+                try:
+                    self._update_total(sh, wb.Name)
+                except Exception:
+                    pass
+
+            # 列位置全变了，必须清缓存，否则下次录入会写进错列
+            try:
+                self._model_cache.clear()
+            except Exception:
+                pass
         except Exception as e:
             return False, f"删除过程中出错：{e}"
+        finally:
+            try:
+                self.conn.app.ScreenUpdating = True
+                self.conn.app.DisplayAlerts = True
+                self.conn.app.Calculation = -4105
+            except Exception:
+                pass
 
-        self._safe_save(wb)
-        return True, f"已删除 {deleted_total} 列（涉及 {len(grouped)} 个 sheet）。"
+        msg = f"已删除 {deleted_total} 列（涉及 {len(grouped)} 个 sheet）。"
+        msg += "\n本次操作没有保存文件，请检查后自己按 Ctrl+S。"
+        if skipped:
+            msg += f"\n跳过（不是打磨表结构）：{'、'.join(skipped)}"
+        return True, msg
 
     def clean_empty_columns(self, sheet_name):
         wb = self.conn.get_active_workbook()
@@ -1431,13 +1710,22 @@ class EntryManager:
         return self.verify_workbook(wb)
 
     # ---------- 清理离职表 ----------
-    def find_empty_sheets(self):
-        """扫描所有 sheet，找出 3-33 行 B 列往后完全没数据的 sheet（离职/空表）"""
-        wb = self.conn.get_active_workbook()
+    def find_empty_sheets(self, wb=None):
+        """找“离职表”。
+
+        返回 (empty, headerless, err)：
+          empty      —— 有型号列表头、但 3~33 行整月没数据的表（可以当离职表删）
+          headerless —— 只有日期列、连型号列都没有的表（多半是新建人员，绝不自动删）
+
+        旧版把 headerless 也当空表删掉，会把刚“新增人员”建好的表删没。
+        """
         if wb is None:
-            return [], "未检测到活动工作簿"
+            wb = self.conn.get_active_workbook()
+        if wb is None:
+            return [], [], "未获取到活动工作簿"
 
         empty = []
+        headerless = []
 
         try:
             self.conn.app.ScreenUpdating = False
@@ -1463,29 +1751,30 @@ class EntryManager:
                 if name == "合计":
                     continue
 
+                # 只处理打磨表结构的表
+                if not self.sheet_is_damo_layout(sh):
+                    continue
+
                 try:
                     last_col = self.conn.scan_last_model_col(sh)
                 except Exception:
                     continue
 
                 if last_col < 2:
-                    empty.append(name)
+                    headerless.append(name)
                     continue
 
                 try:
-                    rng = sh.Range(sh.Cells(ROW_START, 2), sh.Cells(ROW_END, last_col))
-                    vals = rng.Value
+                    n_cols = last_col - 1
+                    vals = self._read_grid(
+                        sh.Range(sh.Cells(ROW_START, 2), sh.Cells(ROW_END, last_col)),
+                        ROW_END - ROW_START + 1, n_cols)
                 except Exception as e:
                     print(f"读 {name} 失败: {e}")
                     continue
 
-                if not isinstance(vals, tuple):
-                    vals = ((vals,),)
-
                 has_data = False
                 for row in vals:
-                    if not isinstance(row, tuple):
-                        row = (row,)
                     for v in row:
                         if v is None:
                             continue
@@ -1505,7 +1794,7 @@ class EntryManager:
                 if not has_data:
                     empty.append(name)
         except Exception as e:
-            return [], f"扫描失败: {e}"
+            return [], [], f"扫描失败: {e}"
         finally:
             try:
                 self.conn.app.ScreenUpdating = True
@@ -1520,41 +1809,52 @@ class EntryManager:
             except Exception:
                 pass
 
-        return empty, ""
+        return empty, headerless, ""
 
-    def delete_sheets(self, names):
-        """删除指定名字的 sheet"""
-        wb = self.conn.get_active_workbook()
+    def delete_sheets(self, wb=None, sheet_names=None):
         if wb is None:
-            return False, "未检测到活动工作簿"
+            wb = self.conn.get_active_workbook()
+        if wb is None:
+            return False, "未获取到活动工作簿"
+        if not sheet_names:
+            return False, "未提供要删除的 sheet 列表"
+
+        try:
+            total = wb.Sheets.Count
+        except Exception:
+            total = 0
+        if total and len(sheet_names) >= total:
+            return False, "不能删除全部工作表（至少保留一个）。"
+
         try:
             self.conn.app.DisplayAlerts = False
         except Exception:
             pass
+
         deleted = 0
         try:
-            for name in names:
+            for name in sheet_names:
                 try:
                     wb.Sheets(name).Delete()
                     deleted += 1
                 except Exception as e:
                     print(f"删除 {name} 失败: {e}")
-            try:
-                wb.Save()
-            except Exception:
-                pass
+
+            return True, f"成功删除 {deleted} 个 sheet"
+        except Exception as e:
+            return False, f"删除失败：{e}"
         finally:
             try:
                 self.conn.app.DisplayAlerts = True
             except Exception:
                 pass
-        return True, f"已删除 {deleted} 个 sheet"
 
     # ---------- 检查与修正页边距及打印方向 ----------
-    def check_and_fix_margins(self, fix=False):
-        wb = self.conn.get_active_workbook()
+    def check_and_fix_margins(self, wb=None, fix=False):
         if wb is None:
-            return False, [], "未检测到活动工作簿。"
+            wb = self.conn.get_active_workbook()
+        if wb is None:
+            return False, [], "未获取到活动工作簿"
 
         cm_to_pt = 28.3464567
         target_left = 2.0 * cm_to_pt

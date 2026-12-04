@@ -5,6 +5,7 @@
 
 import os
 import re
+import math
 import datetime
 from collections import defaultdict
 
@@ -40,6 +41,46 @@ def _eval_math_expr(text):
         return float(eval(s))
     except Exception:
         return None
+
+def _split_total_by_people(total, n):
+    """把总数按人数分配：四舍五入取整，并把舍入差额用 ±1 摊平，保证合计不变。
+
+    例：100 / 3 → [34, 33, 33]
+        101 / 3 → [33, 34, 34]
+        10 / 4  → [2, 2, 3, 3]（2.5 四舍五入是 3，但为了合计=10，前两人各减 1）
+    """
+    try:
+        total = float(total)
+        n = int(n)
+    except (ValueError, TypeError):
+        return []
+    if n <= 0:
+        return []
+    per = int(math.floor(total / n + 0.5))
+    vals = [per] * n
+
+    diff = total - per * n
+    i = 0
+    while diff >= 0.5 and i < n:
+        vals[i] += 1
+        diff -= 1
+        i += 1
+    i = 0
+    while diff <= -0.5 and i < n:
+        vals[i] -= 1
+        diff += 1
+        i += 1
+    return vals
+
+
+def _format_num(v):
+    try:
+        if float(v).is_integer():
+            return "%d" % int(v)
+        return "%g" % v
+    except (ValueError, TypeError):
+        return str(v)
+
 
 class ShiftSelectListWidget(QListWidget):
     """自定义列表控件：支持 Shift 键连选，且保留直接点击多选的功能"""
@@ -182,6 +223,7 @@ class MultiDialog(QDialog):
         self.manager = entry_manager
         self.parent_window = parent
         self.batch_count = 0
+        self.batch_record_count = 0
 
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
         layout = QVBoxLayout(self)
@@ -193,7 +235,13 @@ class MultiDialog(QDialog):
             self.list_widget.addItem(QListWidgetItem(name))
         layout.addWidget(self.list_widget)
 
+        self.lbl_selected = QLabel("已选 0 人")
+        self.lbl_selected.setStyleSheet("color: #0078D7; font-weight: bold;")
+        layout.addWidget(self.lbl_selected)
+        self.list_widget.itemSelectionChanged.connect(self._update_selected_count)
+
         self._restore_last_selection()
+        self._update_selected_count()
 
         layout.addWidget(QLabel("日期（几号）："))
         self.txt_day = QLineEdit()
@@ -328,6 +376,13 @@ class MultiDialog(QDialog):
                     return True
         return super().eventFilter(obj, event)
 
+    def _update_selected_count(self):
+        try:
+            n = len(self.list_widget.selectedItems())
+            self.lbl_selected.setText(f"已选 {n} 人" if n else "已选 0 人（请在上方列表里多选人员）")
+        except Exception:
+            pass
+
     def _restore_last_selection(self):
         raw = self.settings.value("multi_last_persons", "", type=str)
         if not raw: return
@@ -343,6 +398,7 @@ class MultiDialog(QDialog):
     def clear_selection(self):
         self.list_widget.clearSelection()
         self.list_widget.setCurrentRow(-1)
+        self._update_selected_count()
 
     def do_multi_entry(self):
         selected = [i.text() for i in self.list_widget.selectedItems()]
@@ -398,6 +454,12 @@ class MultiDialog(QDialog):
         n = len(selected)
         results = []
         actual_success_count = 0
+        stack_before = len(self.manager.undo_stack)
+
+        # 按人数分配：四舍五入取整，差额用 ±1 摊平，保证总数不变
+        shares = {}
+        for m, t_val in zip(models, total_nums):
+            shares[m] = _split_total_by_people(t_val, n)
 
         try:
             for i, name in enumerate(selected):
@@ -412,8 +474,9 @@ class MultiDialog(QDialog):
 
                 person_ok = True
                 for m, t_val in zip(models, total_nums):
-                    per_person_qty = t_val / n
-                    ok, msg = self.manager.entry(name, day, m, str(per_person_qty))
+                    per_person_qty = shares[m][i]
+                    qty_text = ("%d" % per_person_qty) if float(per_person_qty).is_integer() else ("%g" % per_person_qty)
+                    ok, msg = self.manager.entry(name, day, m, qty_text)
                     if not ok:
                         person_ok = False
                         results.append(f"{name} - 型号 {m} 失败：{msg}")
@@ -426,6 +489,11 @@ class MultiDialog(QDialog):
                 self.manager.conn.save_active()
                 if self.parent_window:
                     try:
+                        self.parent_window._no_autosave = False
+                        self.parent_window._unsaved_clean_wbs = []
+                    except Exception:
+                        pass
+                    try:
                         self.parent_window._last_sheet = selected[-1] if selected else ""
                         self.parent_window.refresh_sheets()
                     except Exception:
@@ -435,6 +503,14 @@ class MultiDialog(QDialog):
                 msg_all = f"成功为 {actual_success_count} 人录入了 {len(models)} 个型号。"
             else:
                 msg_all = "\n".join(results)
+
+            if n > 1 and actual_success_count > 0:
+                alloc = []
+                for m in models:
+                    vals = shares.get(m, [])
+                    alloc.append(f"{m}：" + "/".join(
+                        ("%d" % v) if float(v).is_integer() else ("%g" % v) for v in vals))
+                msg_all += "\n\n【四舍五入分配】\n" + "\n".join(alloc)
         except Exception as e:
             msg_all = f"录入发生异常：{e}"
 
@@ -444,8 +520,9 @@ class MultiDialog(QDialog):
 
         self.lbl_status.setText(msg_all)
         self.batch_count = actual_success_count
+        self.batch_record_count = max(0, len(self.manager.undo_stack) - stack_before)
 
-        if self.batch_count > 0:
+        if self.batch_record_count > 0:
             self.btn_undo.setEnabled(True)
             self.settings.setValue("multi_last_day", day)
             self.settings.setValue("multi_last_model", models_str)
@@ -461,9 +538,13 @@ class MultiDialog(QDialog):
             self.lbl_status.setText("没有可撤回的数据了。")
             self.btn_undo.setEnabled(False)
             return
+        if self.batch_record_count <= 0:
+            self.lbl_status.setText("没有可撤回的本批数据了。")
+            self.btn_undo.setEnabled(False)
+            return
 
-        # ★ 核心修复：从 undo_stack 中提取最近 batch_count 条记录，生成撤回明细
-        records = self.manager.undo_stack[-self.batch_count:]
+        # 从 undo_stack 中提取最近 batch_record_count 条记录，生成撤回明细
+        records = self.manager.undo_stack[-self.batch_record_count:]
         info_lines = []
         for rec in reversed(records):  # 倒序，显示最后录的在最上面
             sheet = rec.get("sheet_name", "未知人员")
@@ -492,7 +573,7 @@ class MultiDialog(QDialog):
         reply = self._show_msg(
             QMessageBox.Question,
             "批量撤回",
-            f"确定要撤回刚刚录入的这 {self.batch_count} 人的数据吗？\n\n【撤回明细】\n{msg_detail}\n\n（连续执行 {self.batch_count} 次撤回）",
+            f"确定要撤回刚刚录入的这 {self.batch_record_count} 条记录（{self.batch_count} 人）吗？\n\n【撤回明细】\n{msg_detail}\n\n（连续执行 {self.batch_record_count} 次撤回）",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes
         )
@@ -500,7 +581,7 @@ class MultiDialog(QDialog):
 
         success = 0
         results = []
-        for _ in range(self.batch_count):
+        for _ in range(self.batch_record_count):
             if not self.manager.undo_stack:
                 break
 
@@ -538,9 +619,9 @@ class MultiDialog(QDialog):
         self.btn_undo.setEnabled(len(self.manager.undo_stack) > 0)
 
     def do_multi_redo(self):
-        if self.batch_count <= 0: return
+        if self.batch_record_count <= 0: return
         success = 0
-        for _ in range(self.batch_count):
+        for _ in range(self.batch_record_count):
             ok, _ = self.manager.redo()
             if ok:
                 success += 1
@@ -610,7 +691,8 @@ class MultiBatchDialog(QDialog):
 
     def _update_count(self):
         n = len(self.list_widget.selectedItems())
-        self.lbl_info.setText(f"已选 {n} 人")
+        total = self.list_widget.count()
+        self.lbl_info.setText(f"已选 {n} 人 / 共 {total} 人")
 
     def clear_selection(self):
         self.list_widget.clearSelection()
@@ -628,14 +710,21 @@ class MultiBatchDialog(QDialog):
 
 
 class CleanEmptyDialog(QDialog):
-    def __init__(self, preview_text, total, sheet_count, parent=None):
+    def __init__(self, preview_text, total, sheet_count, empty_sheet_count=0, empty_total=0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("清理空列")
-        self.resize(560, 640)
+        self.resize(640, 680)
         self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
         layout = QVBoxLayout(self)
 
-        info = QLabel(f"共发现 {total} 个空列，分布在 {sheet_count} 个 sheet：\n（删除后无法自动恢复，请确认）")
+        if total == 0 and empty_total > 0:
+            head = (f"有数据的表里没有空列；\n"
+                    f"但发现 {empty_sheet_count} 张“整月没有数据”的表（共 {empty_total} 列）\n"
+                    "按规则默认不删；如果确实要清空它们，请勾选下面的选项。\n")
+        else:
+            head = (f"共发现 {total} 个空列，分布在 {sheet_count} 个 sheet：\n"
+                    "（只删“第3~33行完全没有数据”的列；“时间/样品”列不删）\n")
+        info = QLabel(head + "删完不会自动保存；如果删错了，关闭文件时选“不保存”即可还原。")
         info.setWordWrap(True)
         layout.addWidget(info)
 
@@ -643,6 +732,13 @@ class CleanEmptyDialog(QDialog):
         self.txt.setReadOnly(True)
         self.txt.setPlainText(preview_text)
         layout.addWidget(self.txt, 1)
+
+        self.chk_include_empty = QCheckBox(
+            f"同时清理“整月无数据”的表：{empty_total} 列 / {empty_sheet_count} 张表\n"
+            "⚠ 勾选后这些表会被删到只剩日期列，请确认后再勾")
+        self.chk_include_empty.setEnabled(empty_total > 0)
+        self.chk_include_empty.setChecked(False)
+        layout.addWidget(self.chk_include_empty)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -654,12 +750,14 @@ class CleanEmptyDialog(QDialog):
         btn_row.addWidget(btn_cancel)
         layout.addLayout(btn_row)
 
+    def include_empty(self):
+        return self.chk_include_empty.isEnabled() and self.chk_include_empty.isChecked()
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
             self.reject()
             return
         super().keyPressEvent(event)
-
 
 class QueryDateDialog(QDialog):
     def __init__(self, conn, parent=None):
@@ -718,6 +816,11 @@ class QueryDateDialog(QDialog):
         self.list_sheets.setSelectionMode(QListWidget.MultiSelection)
         self.list_sheets.setMaximumHeight(150)
         layout.addWidget(self.list_sheets)
+
+        self.lbl_sheets_count = QLabel("已选 0 个表")
+        self.lbl_sheets_count.setStyleSheet("color: #0078D7;")
+        layout.addWidget(self.lbl_sheets_count)
+        self.list_sheets.itemSelectionChanged.connect(self._update_sheet_count)
 
         self.txt_result = QPlainTextEdit()
         self.txt_result.setReadOnly(True)
@@ -793,14 +896,24 @@ class QueryDateDialog(QDialog):
                     continue
                 if n == "合计": continue
                 item = QListWidgetItem(n)
-                item.setSelected(True)
                 self.list_sheets.addItem(item)
+                item.setSelected(True)
+            self._update_sheet_count()
         except Exception as e:
             print("加载 sheet 列表失败:", e)
+
+    def _update_sheet_count(self):
+        try:
+            n = len(self.list_sheets.selectedItems())
+            total = self.list_sheets.count()
+            self.lbl_sheets_count.setText(f"已选 {n} 个表（共 {total} 个）")
+        except Exception:
+            pass
 
     def _set_all(self, flag):
         for i in range(self.list_sheets.count()):
             self.list_sheets.item(i).setSelected(flag)
+        self._update_sheet_count()
 
     def _on_manual_changed(self, text):
         has_manual = bool(text.strip())
@@ -989,6 +1102,11 @@ class GlobalQueryDialog(QDialog):
         self.list_wbs.setMaximumHeight(120)
         layout.addWidget(self.list_wbs)
 
+        self.lbl_wbs_count = QLabel("已选 0 个工作簿")
+        self.lbl_wbs_count.setStyleSheet("color: #0078D7;")
+        layout.addWidget(self.lbl_wbs_count)
+        self.list_wbs.itemSelectionChanged.connect(self._update_wb_count)
+
         self._load_workbooks_and_persons()
 
         btn_row = QHBoxLayout()
@@ -1012,18 +1130,46 @@ class GlobalQueryDialog(QDialog):
         btn_close.clicked.connect(self.close)
         layout.addWidget(btn_close)
 
+    def _update_wb_count(self):
+        try:
+            n = len(self.list_wbs.selectedItems())
+            total = self.list_wbs.count()
+            self.lbl_wbs_count.setText(f"已选 {n} 个工作簿（共 {total} 个）")
+        except Exception:
+            pass
+
+    def _sheet_looks_like_person(self, sh):
+        """打磨/水磨这类表：A2=日期，表名就是人员名。
+        排除“26年十一月”“汇总”这种明显不是人名的表。"""
+        try:
+            name = str(sh.Name).strip()
+            if not name:
+                return False
+            for bad in ("年", "月", "汇总", "合计", "总计", "统计", "报表", "明细", "Sheet"):
+                if bad in name:
+                    return False
+            if re.fullmatch(r"\d+", name):
+                return False
+            if str(sh.Cells(2, 1).Value).strip() != "日期":
+                return False
+            return True
+        except Exception:
+            return False
+
     def _on_person_changed(self, text):
         person = re.sub(r'\(.*\)$', '', text).strip()
         if not person:
             self.list_wbs.clear()
+            self._update_wb_count()
             return
         if person in self.person_map:
             wbs = self.person_map[person]
             self.list_wbs.clear()
             for wb in sorted(set(wbs)):
                 item = QListWidgetItem(wb)
-                item.setSelected(True)
                 self.list_wbs.addItem(item)
+                item.setSelected(True)
+            self._update_wb_count()
 
     def _read_range(self, rng):
         vals = rng.Value
@@ -1050,7 +1196,7 @@ class GlobalQueryDialog(QDialog):
                 for sh in wb.Sheets:
                     sh_name = sh.Name
                     if sh_name == "合计": continue
-                    if re.match(r'^[\u4e00-\u9fa5]{2,4}$', sh_name):
+                    if self._sheet_looks_like_person(sh):
                         self.person_map.setdefault(sh_name, []).append(wb_name)
                     else:
                         used = sh.UsedRange
@@ -1086,6 +1232,7 @@ class GlobalQueryDialog(QDialog):
     def _set_all_wbs(self, flag):
         for i in range(self.list_wbs.count()):
             self.list_wbs.item(i).setSelected(flag)
+        self._update_wb_count()
 
     def do_query(self):
         raw_person = self.cbo_person.currentText().strip()
@@ -1105,38 +1252,39 @@ class GlobalQueryDialog(QDialog):
         QApplication.processEvents()
 
         results = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
-        try:
-            self.conn.app.ScreenUpdating = False
-            self.conn.app.Calculation = -4135
-        except Exception:
-            pass
-
         total_grand = 0
         model_grand = defaultdict(float)
 
-        for wb_name in selected_wbs:
-            QApplication.processEvents()  # 防卡顿
+        try:
             try:
-                wb = self.conn.app.Workbooks(wb_name)
+                self.conn.app.ScreenUpdating = False
+                self.conn.app.Calculation = -4135
             except Exception:
-                continue
-            for sh in wb.Sheets:
+                pass
+
+            for wb_name in selected_wbs:
+                QApplication.processEvents()  # 防卡顿
                 try:
-                    sh_name = sh.Name
+                    wb = self.conn.app.Workbooks(wb_name)
                 except Exception:
                     continue
-                if sh_name == person:
-                    self._parse_paidan_sheet(sh, wb_name, date_str, results)
-                elif "退打磨" in wb_name:
-                    self._parse_tuimoda_sheet(sh, wb_name, date_str, results)
-                else:
-                    self._parse_generic_sheet(sh, wb_name, person, date_str, results)
-
-        try:
-            self.conn.app.ScreenUpdating = True
-            self.conn.app.Calculation = -4105
-        except Exception:
-            pass
+                for sh in wb.Sheets:
+                    try:
+                        sh_name = sh.Name
+                    except Exception:
+                        continue
+                    if sh_name == person:
+                        self._parse_paidan_sheet(sh, wb_name, date_str, results)
+                    elif "退打磨" in wb_name:
+                        self._parse_tuimoda_sheet(sh, wb_name, date_str, results)
+                    else:
+                        self._parse_generic_sheet(sh, wb_name, person, date_str, results)
+        finally:
+            try:
+                self.conn.app.ScreenUpdating = True
+                self.conn.app.Calculation = -4105
+            except Exception:
+                pass
 
         report_lines = []
         for wb_name, types_data in results.items():
@@ -1187,14 +1335,22 @@ class GlobalQueryDialog(QDialog):
                 rng_v = self._read_range(sh.Range(sh.Cells(34, 2), sh.Cells(34, last_col)))[0]
                 rng_day = self._read_range(sh.Range(sh.Cells(r, 2), sh.Cells(r, last_col)))[0]
                 for h, v, d in zip(rng_h, rng_v, rng_day):
-                    if h is not None and d is not None and str(d).strip() != "":
-                        q = float(v) if v is not None else 0
-                        if q == 0:
-                            try:
-                                q = float(d)
-                            except:
-                                q = 1
-                        if q > 0: results[wb_name]["排单表(按天)"][str(h).strip()] += q
+                    if h is None:
+                        continue
+                    if d is None or str(d).strip() == "":
+                        continue
+                    # ★ 按天查询就用“当天格子里的数”，不能拿第34行的月合计
+                    q = 0.0
+                    try:
+                        q = float(d)
+                    except (ValueError, TypeError):
+                        # 当天格子里是文字（如“√”），退回用合计值
+                        try:
+                            q = float(v) if v is not None else 0.0
+                        except (ValueError, TypeError):
+                            q = 0.0
+                    if q > 0:
+                        results[wb_name]["排单表(按天)"][str(h).strip()] += q
             else:
                 rng_h = self._read_range(sh.Range(sh.Cells(2, 2), sh.Cells(2, last_col)))[0]
                 rng_v = self._read_range(sh.Range(sh.Cells(34, 2), sh.Cells(34, last_col)))[0]
@@ -1295,6 +1451,8 @@ class MainWindow(QWidget):
         self._last_workbook = ""
         self._last_sheet = ""
         self._restoring = False
+        self._no_autosave = False
+        self._unsaved_clean_wbs = []
         self.batch_mode = False
         self.batch_persons = []
         self.batch_index = 0
@@ -1616,6 +1774,39 @@ class MainWindow(QWidget):
         self.show()
         self.settings.setValue("window_on_top", 1 if state else 0)
 
+    def _all_workbooks(self):
+        """列出当前 WPS 实例里的所有工作簿。
+
+        先取 app.Workbooks；再补一遍 app.Windows 的父工作簿。
+        有些情况下（多窗口/部分文档）Workbooks 里会少，用 Windows 兜底。
+        """
+        result = []
+        seen = set()
+        try:
+            for wb in self.conn.app.Workbooks:
+                try:
+                    nm = str(wb.Name)
+                except Exception:
+                    continue
+                if nm not in seen:
+                    seen.add(nm)
+                    result.append(wb)
+        except Exception:
+            pass
+        try:
+            for win in self.conn.app.Windows:
+                try:
+                    wb = win.Parent
+                    nm = str(wb.Name)
+                except Exception:
+                    continue
+                if nm not in seen:
+                    seen.add(nm)
+                    result.append(wb)
+        except Exception:
+            pass
+        return result
+
     def do_batch_start(self):
         if self.batch_mode:
             reply = self._show_msg(QMessageBox.Question, "退出批量录入",
@@ -1664,15 +1855,30 @@ class MainWindow(QWidget):
 
         total = len(self.batch_persons)
         self.log.setText(
-            f"批量录入已开始：{first}（1/{total}）\n请先输入型号，再输入数量。\n录入完成后会自动跳转下一位。\n发现录错可按 Ctrl+Z 或点'撤回'回退上一步。\n想退出批量：点'退出批量'按钮 或 按 ESC。")
+            f"批量录入已开始：{first}（1/{total}）\n"
+            "① 一个型号一个数量：型号 123，数量 22\n"
+            "② 一次录多个型号：型号 123 321，数量 22 33（空格/逗号分隔，必须一一对应）\n"
+            "录入后自动跳到下一位。录错可点“撤回”回退上一批。\n"
+            "想退出：点“退出批量”按钮 或 按 ESC。")
 
     def do_batch_entry(self):
-        if not self.batch_mode: return
-        person = self.batch_persons[self.batch_index]
+        """批量录入：当前人 → 录入（支持一次多个型号）→ 自动跳到下一位。"""
+        if not self.batch_mode:
+            return
+
         total_persons = len(self.batch_persons)
+        if total_persons == 0:
+            self._cancel_batch()
+            return
+        if self.batch_index >= total_persons:
+            self.log.setText("本轮批量录入已全部完成，请点击“退出批量”结束。")
+            return
+
+        person = self.batch_persons[self.batch_index]
 
         models_str = self.txt_model.text().strip()
-        if models_str: self.batch_model = models_str
+        if models_str:
+            self.batch_model = models_str
         if not self.batch_model:
             self.log.setText("请先输入型号")
             self.txt_model.setFocus()
@@ -1680,7 +1886,11 @@ class MainWindow(QWidget):
 
         qty_str = self.txt_qty.text().strip()
         if not qty_str:
-            self.log.setText(f"请输入数量（{person}）")
+            self.log.setText(
+                f"请输入数量（当前：{person}，{self.batch_index + 1}/{total_persons}）\n"
+                f"型号：{self.batch_model}"
+            )
+            self.txt_qty.setFocus()
             return
 
         day = self.txt_day.text().strip()
@@ -1691,16 +1901,107 @@ class MainWindow(QWidget):
 
         models = _split_list(self.batch_model)
         qty_exprs = _split_list(qty_str)
+        if not models:
+            self.log.setText("型号不能为空")
+            return
+        if not qty_exprs:
+            self.log.setText("数量不能为空")
+            return
 
-        # ★ 极度重要：型号个数必须与数量个数完全一致
+        # 型号个数必须与数量个数一一对应
         if len(models) != len(qty_exprs):
             self._show_msg(
                 QMessageBox.Warning,
                 "数量不匹配",
                 f"当前人员 [{person}]：您输入了 {len(models)} 个型号，却输入了 {len(qty_exprs)} 个数量。\n"
-                f"请确保型号与数量一一对应。本次不执行录入，请修改后重试。"
+                f"请确保型号与数量一一对应（例：型号 [123 321]，数量 [22 33]）。\n"
+                f"本次不执行录入，请修改后重试。"
             )
             return
+
+        qty_vals = []
+        for q in qty_exprs:
+            v = _eval_math_expr(q)
+            if v is None:
+                self._show_msg(QMessageBox.Warning, "数量不合法", f"数量表达式不合法：{q}")
+                return
+            qty_vals.append(v)
+
+        self.setEnabled(False)
+        QApplication.processEvents()
+
+        ok_models = []
+        fail_msgs = []
+        stack_before = len(self.manager.undo_stack)
+
+        try:
+            for m, q in zip(models, qty_vals):
+                qty_text = str(int(q)) if float(q).is_integer() else ("%g" % q)
+                ok, msg = self.manager.entry(person, day, m, qty_text)
+                if ok:
+                    ok_models.append(m)
+                else:
+                    fail_msgs.append(f"[{m} × {qty_text}] {msg}")
+            if ok_models:
+                self.conn.save_active()
+                self._no_autosave = False
+                self._unsaved_clean_wbs = []
+        finally:
+            self.setEnabled(True)
+            self.activateWindow()
+            QApplication.processEvents()
+
+        if not ok_models:
+            self.log.setText("本次录入失败：" + "；".join(fail_msgs))
+            self._show_msg(QMessageBox.Warning, "批量录入失败",
+                           "\n".join(fail_msgs) or "录入失败，请检查。")
+            return
+
+        # 记录这一批，供“撤回上一批”使用
+        records = list(self.manager.undo_stack[stack_before:])
+        self.batch_history.append({
+            "person": person,
+            "model": self.batch_model,
+            "qty": qty_str,
+            "records": records,
+        })
+
+        done = self.batch_index + 1
+        self.txt_qty.clear()
+
+        if done >= total_persons:
+            self.batch_index = total_persons
+            self.log.setText(
+                f"批量录入完成：{total_persons} 人已全部录入。\n"
+                f"本轮已自动保存；如需回退可按“撤回”。\n点“退出批量”结束。"
+            )
+            self._show_msg(
+                QMessageBox.Information, "批量录入完成",
+                f"已为全部 {total_persons} 人录入完成。\n"
+                f"最后一位：{person}，型号：{self.batch_model}\n\n"
+                f"如需回退，点“撤回”可撤销上一批。"
+            )
+            return
+
+        self.batch_index = done
+        nxt = self.batch_persons[self.batch_index]
+        try:
+            self.conn.activate_sheet(nxt)
+        except Exception as e:
+            print("切换 sheet 失败:", e)
+        self._last_sheet = nxt
+        try:
+            self.settings.setValue(f"last_sheet_for_{self.conn.get_workbook_name()}", nxt)
+        except Exception:
+            pass
+        self.refresh_sheets()
+
+        self.log.setText(
+            f"已完成 {done}/{total_persons} 人。当前：{nxt}（{self.batch_index + 1}/{total_persons}）\n"
+            f"型号：{self.batch_model}（要换型号直接改上面的“型号”框）\n"
+            f"请输入数量后回车，自动跳到下一位。"
+        )
+        self.txt_qty.setFocus()
 
     def do_batch_undo(self):
         if not self.batch_history:
@@ -1740,16 +2041,19 @@ class MainWindow(QWidget):
         if reply != QMessageBox.Yes:
             return
 
-        # 用户确认后，正式出栈
-        self.batch_history.pop()
-
         self.setEnabled(False)
         QApplication.processEvents()
 
         undo_success_models = []
 
         try:
-            wb = self.conn.get_active_workbook()
+            wb = None
+            try:
+                wb = self.conn.app.Workbooks(recs[0].get("wb_name", ""))
+            except Exception:
+                wb = None
+            if wb is None:
+                wb = self.conn.get_active_workbook()
             if wb is None:
                 self._show_msg(QMessageBox.Warning, "批量回退", "未检测到工作簿")
                 return
@@ -1798,6 +2102,10 @@ class MainWindow(QWidget):
             self.setEnabled(True)
             self.activateWindow()
             QApplication.processEvents()
+
+        # 确认恢复成功后才出栈（失败时保留，方便重试）
+        if self.batch_history and self.batch_history[-1] is item:
+            self.batch_history.pop()
 
         # 将界面恢复到被撤回的那个人的状态
         try:
@@ -1868,6 +2176,8 @@ class MainWindow(QWidget):
             self.log.setText(f"单价表加载失败：{self.price_table.error}")
 
     def try_scan_prices(self):
+        if getattr(self, "_no_autosave", False):
+            return
         wb_name = self.conn.get_workbook_name()
         if "干磨" not in wb_name or wb_name in self._scanned_workbooks or not self.price_table.loaded: return
         self._scanned_workbooks.add(wb_name)
@@ -1915,26 +2225,42 @@ class MainWindow(QWidget):
         if self.conn.app is None:
             self._show_msg(QMessageBox.Warning, "提示", "未连接到 WPS，请先打开需要检查的表格。")
             return
+
         try:
-            all_wbs = [wb for wb in self.conn.app.Workbooks]
+            all_wbs = self._all_workbooks()
         except Exception as e:
             self._show_msg(QMessageBox.Warning, "提示", f"获取已打开工作簿失败：{e}")
             return
+
+        if not all_wbs:
+            self._show_msg(QMessageBox.Information, "提示", "当前没有打开任何工作簿，请先打开需要检查的文件。")
+            return
+
         target_wbs = []
         wb_names = []
+        skipped_names = []
+        # 只处理打磨类产量表，避免改到排单表、生产报表等无关文件
         for wb in all_wbs:
-            name = wb.Name
-            if "干磨" in name or "修帽子" in name:
+            try:
+                name = wb.Name
+            except Exception:
+                continue
+            if self.manager.is_damo_workbook_name(name):
                 target_wbs.append(wb)
                 wb_names.append(name)
+            else:
+                skipped_names.append(name)
+
         if not target_wbs:
-            self._show_msg(QMessageBox.Information, "提示",
-                           "当前没有打开任何需要检查的工作簿（名称包含'干磨'或'修帽子'）。")
+            self._show_msg(QMessageBox.Warning, "提示",
+                           "没有可检查的打磨类工作簿。\n"
+                           f"已跳过：{'、'.join(skipped_names) if skipped_names else '无'}")
             return
-        preview = "、\n".join(wb_names[:5])
-        if len(wb_names) > 5: preview += f" 等 {len(wb_names)} 个文件"
+
+        # ★ 优化提示框：将所有的表名都列出来，方便确认
+        preview = "\n".join(f" · {n}" for n in wb_names)
         reply = self._show_msg(QMessageBox.Question, "批量检查修正公式",
-                               f"即将检查以下 {len(target_wbs)} 个工作簿的所有 sheet 公式：\n\n{preview}\n\n是否继续？",
+                               f"即将检查当前打开的全部 {len(target_wbs)} 个工作簿的所有 sheet 公式：\n\n{preview}\n\n是否继续？",
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if reply != QMessageBox.Yes: return
 
@@ -1944,6 +2270,7 @@ class MainWindow(QWidget):
         try:
             for wb in target_wbs:
                 try:
+                    # 调用底层逻辑检查并修正
                     fixes = self.manager.verify_workbook(wb)
                     if fixes:
                         for f in fixes: total_fixes.append(f"[{wb.Name}] {f}")
@@ -1955,10 +2282,10 @@ class MainWindow(QWidget):
             QApplication.processEvents()
 
         if total_fixes:
-            preview = "\n".join(total_fixes[:15])
-            if len(total_fixes) > 15: preview += f"\n... 等共 {len(total_fixes)} 处"
+            preview_fixes = "\n".join(total_fixes[:15])
+            if len(total_fixes) > 15: preview_fixes += f"\n... 等共 {len(total_fixes)} 处"
             self._show_msg(QMessageBox.Information, "检查修正完成",
-                           f"全部检查完成，共修正 {len(total_fixes)} 处公式：\n\n{preview}")
+                           f"全部检查完成，共修正 {len(total_fixes)} 处公式：\n\n{preview_fixes}")
             self.log.setText(f"已修正 {len(target_wbs)} 个文件的公式，共计 {len(total_fixes)} 处")
         else:
             self._show_msg(QMessageBox.Information, "检查修正完成", "检查完毕，所有公式均符合规范，无需修正。")
@@ -1966,45 +2293,134 @@ class MainWindow(QWidget):
         self.refresh_sheets()
 
     def do_check_margins(self):
-        self.setEnabled(False)
-        QApplication.processEvents()
-        try:
-            ok, non_compliant, err = self.manager.check_and_fix_margins(fix=False)
-        finally:
-            self.setEnabled(True)
-            self.activateWindow()
-            QApplication.processEvents()
+        if self.conn.app is None:
+            self._show_msg(QMessageBox.Warning, "提示", "未连接到 WPS，请先打开需要检查的表格。")
+            return
 
-        if not ok:
-            self._show_msg(QMessageBox.Warning, "检查排版", err)
+        try:
+            all_wbs = self._all_workbooks()
+        except Exception as e:
+            self._show_msg(QMessageBox.Warning, "提示", f"获取已打开工作簿失败：{e}")
             return
-        if not non_compliant:
-            self._show_msg(QMessageBox.Information, "检查排版",
-                           "当前工作簿所有 sheet 的排版均符合要求：\n· 左边距 2cm，其余边距 1cm\n· 横向打印")
-            self.log.setText("检查排版：全部符合要求")
+
+        if not all_wbs:
+            self._show_msg(QMessageBox.Information, "提示", "当前没有打开任何工作簿，请先打开需要检查的文件。")
             return
-        preview = "、".join(non_compliant[:10])
-        if len(non_compliant) > 10: preview += f" 等 {len(non_compliant)} 个"
-        reply = self._show_msg(QMessageBox.Question, "检查排版",
-                               f"发现以下 {len(non_compliant)} 个 sheet 的排版不符合要求：\n{preview}\n\n是否统一修改为（左边距 2cm，右/上/下边距 1cm）且【横向打印】？",
+
+        # 只处理打磨类产量表
+        target_wbs = []
+        wb_names = []
+        skipped_names = []
+        for wb in all_wbs:
+            try:
+                name = wb.Name
+            except Exception:
+                continue
+            if self.manager.is_damo_workbook_name(name):
+                target_wbs.append(wb)
+                wb_names.append(name)
+            else:
+                skipped_names.append(name)
+
+        if not target_wbs:
+            self._show_msg(QMessageBox.Warning, "提示",
+                           "没有可检查的打磨类工作簿。\n"
+                           f"已跳过：{'、'.join(skipped_names) if skipped_names else '无'}")
+            return
+
+        preview = "\n".join(f" · {n}" for n in wb_names)
+        reply = self._show_msg(QMessageBox.Question, "批量检查排版",
+                               f"即将检查 {len(target_wbs)} 个打磨工作簿的排版：\n\n{preview}\n\n（检查项：左边距 2cm，其余边距 1cm，横向打印）\n\n是否继续？",
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if reply != QMessageBox.Yes: return
 
         self.setEnabled(False)
         QApplication.processEvents()
+
+        all_non_compliant = []
+        has_error = False
+        error_msg = ""
+
         try:
-            ok, _, err2 = self.manager.check_and_fix_margins(fix=True)
+            # 1. 遍历打磨工作簿，先只检查不修改
+            for wb in target_wbs:
+                try:
+                    wb_name = wb.Name
+                    ok, non_compliant, err = self.manager.check_and_fix_margins(wb=wb, fix=False)
+                    if not ok:
+                        has_error = True
+                        error_msg += f"[{wb_name}] {err}\n"
+                    else:
+                        for sh_name in non_compliant:
+                            all_non_compliant.append((wb_name, sh_name))
+                except Exception as e:
+                    has_error = True
+                    error_msg += f"[{wb.Name}] 检查异常：{e}\n"
         finally:
             self.setEnabled(True)
             self.activateWindow()
             QApplication.processEvents()
 
-        if ok:
-            self.conn.save_active()
-            self._show_msg(QMessageBox.Information, "检查排版", err2)
-            self.log.setText(err2)
+        if has_error:
+            self._show_msg(QMessageBox.Warning, "检查排版", f"检查过程中出现错误：\n{error_msg}")
+            return
+
+        if not all_non_compliant:
+            self._show_msg(QMessageBox.Information, "检查排版",
+                           f"{len(target_wbs)} 个打磨工作簿的所有 sheet 排版均符合要求：\n· 左边距 2cm，其余边距 1cm\n· 横向打印")
+            self.log.setText("检查排版：全部符合要求")
+            return
+
+        # 2. 整理不符合要求的 sheet 列表
+        preview_lines = []
+        for wb_name, sh_name in all_non_compliant[:15]:
+            preview_lines.append(f" · 【{wb_name}】{sh_name}")
+        if len(all_non_compliant) > 15:
+            preview_lines.append(f" ... 等共计 {len(all_non_compliant)} 个 sheet")
+
+        preview_str = "\n".join(preview_lines)
+
+        reply = self._show_msg(QMessageBox.Question, "检查排版",
+                               f"发现以下 {len(all_non_compliant)} 个 sheet 的排版不符合要求：\n{preview_str}\n\n是否统一修改为（左边距 2cm，右/上/下边距 1cm）且【横向打印】？",
+                               QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes: return
+
+        # 3. 遍历打磨工作簿，执行修改并保存
+        self.setEnabled(False)
+        QApplication.processEvents()
+
+        fix_errors = ""
+
+        try:
+            for wb in target_wbs:
+                try:
+                    ok, _, err2 = self.manager.check_and_fix_margins(wb=wb, fix=True)
+                    if not ok:
+                        fix_errors += f"[{wb.Name}] {err2}\n"
+                    else:
+                        # 逐个保存工作簿
+                        try:
+                            self.conn.app.DisplayAlerts = False
+                            wb.Save()
+                            self.conn.app.DisplayAlerts = True
+                        except Exception:
+                            pass
+                except Exception as e:
+                    fix_errors += f"[{wb.Name}] 修改异常：{e}\n"
+        finally:
+            self.setEnabled(True)
+            self.activateWindow()
+            QApplication.processEvents()
+
+        if fix_errors:
+            self._show_msg(QMessageBox.Warning, "修正排版", f"部分修改失败：\n{fix_errors}")
+            self.log.setText("部分排版修正失败")
         else:
-            self._show_msg(QMessageBox.Warning, "修正失败", err2)
+            self._show_msg(QMessageBox.Information, "检查排版",
+                           f"全部修改完成，共修复 {len(all_non_compliant)} 个 sheet 的排版。")
+            self.log.setText(f"排版修正完成，共修复 {len(all_non_compliant)} 个 sheet")
+
+        self.refresh_sheets()
 
     def on_opacity_changed(self, value):
         self._apply_opacity(value)
@@ -2262,6 +2678,8 @@ class MainWindow(QWidget):
 
             if success_count > 0:
                 self.conn.save_active()
+                self._no_autosave = False
+                self._unsaved_clean_wbs = []
         finally:
             if self.conn.app:
                 self.conn.app.ScreenUpdating = True
@@ -2420,79 +2838,391 @@ class MainWindow(QWidget):
                 self.refresh_sheets()
 
     def do_clean_empty_sheets(self):
-        empty, err = self.manager.find_empty_sheets()
-        if err:
-            self._show_msg(QMessageBox.Warning, "清理离职表", err)
+        """清理离职表：只删“有型号列、但 3~33 行整月没数据”的表。
+        只有日期列的新建人员表不会被删。
+        """
+        from collections import defaultdict
+
+        if self.conn.app is None:
+            self._show_msg(QMessageBox.Warning, "提示", "未连接到 WPS，请先打开需要检查的表格。")
             return
-        if not empty:
-            self._show_msg(QMessageBox.Information, "清理离职表", "所有 sheet 都有数据，无需清理。")
-            self.log.setText("清理离职表：无空表")
+
+        try:
+            all_wbs = self._all_workbooks()
+        except Exception as e:
+            self._show_msg(QMessageBox.Warning, "提示", f"获取已打开工作簿失败：{e}")
             return
-        preview = "\n".join(f"· {n}" for n in empty[:30])
-        if len(empty) > 30: preview += f"\n…… 共 {len(empty)} 个"
-        msg = f"以下 {len(empty)} 个 sheet 从 3 行到 33 行完全没有数据：\n\n{preview}\n\n是否删除这些 sheet？删除后无法自动恢复。"
-        reply = self._show_msg(QMessageBox.Question, "清理离职表", msg, QMessageBox.Yes | QMessageBox.No,
-                               QMessageBox.No)
+
+        if not all_wbs:
+            self._show_msg(QMessageBox.Information, "提示", "当前没有打开任何工作簿。")
+            return
+
+        targets = []
+        skipped_names = []
+        for wb in all_wbs:
+            try:
+                nm = str(wb.Name)
+            except Exception:
+                continue
+            if self.manager.is_damo_workbook_name(nm):
+                targets.append(wb)
+            else:
+                skipped_names.append(nm)
+
+        if not targets:
+            self._show_msg(
+                QMessageBox.Warning, "清理离职表",
+                "没有可处理的打磨类工作簿。\n"
+                f"已跳过：{'、'.join(skipped_names) if skipped_names else '无'}"
+            )
+            return
+
+        self.setEnabled(False)
+        QApplication.processEvents()
+
+        all_empty = []
+        all_headerless = []
+        has_error = False
+        error_msg = ""
+
+        try:
+            for wb in targets:
+                try:
+                    empty, headerless, err = self.manager.find_empty_sheets(wb=wb)
+                    if err:
+                        has_error = True
+                        error_msg += f"[{wb.Name}] {err}\n"
+                    else:
+                        for sh_name in empty:
+                            all_empty.append((wb, sh_name))
+                        for sh_name in headerless:
+                            all_headerless.append((wb.Name, sh_name))
+                except Exception as e:
+                    has_error = True
+                    error_msg += f"[{wb.Name}] 检查异常：{e}\n"
+        finally:
+            self.setEnabled(True)
+            self.activateWindow()
+            QApplication.processEvents()
+
+        if has_error:
+            self._show_msg(QMessageBox.Warning, "清理离职表", f"检查过程中出现错误：\n{error_msg}")
+            return
+
+        if not all_empty:
+            msg = f"已检查 {len(targets)} 个打磨工作簿，没有可删除的离职表。"
+            if all_headerless:
+                lines = [f"    · 【{wn}】{sn}" for wn, sn in all_headerless[:20]]
+                msg += "\n\n以下表只有日期列（多半是新建人员），已跳过不删：\n" + "\n".join(lines)
+            self._show_msg(QMessageBox.Information, "清理离职表", msg)
+            self.log.setText("清理离职表：没有可删除的表")
+            return
+
+        grouped = defaultdict(list)
+        for wb, sh in all_empty:
+            grouped[wb.Name].append(sh)
+
+        preview_lines = []
+        for wb_name, sh_list in grouped.items():
+            preview_lines.append(f"【{wb_name}】共 {len(sh_list)} 个空表：")
+            for sh_name in sh_list[:8]:
+                preview_lines.append(f"    · {sh_name}")
+            if len(sh_list) > 8:
+                preview_lines.append("    ... 等")
+            preview_lines.append("")
+
+        preview_str = "\n".join(preview_lines)
+        msg = (f"发现以下空表（有型号列表头，但 3~33 行整月没有数据）：\n\n{preview_str}\n"
+               "是否删除这些 sheet？删除后会立即保存。")
+        if all_headerless:
+            msg += ("\n\n另外，以下表只有日期列（新建人员/空表），已自动跳过不删：\n"
+                    + "\n".join(f"    · 【{wn}】{sn}" for wn, sn in all_headerless[:20]))
+
+        reply = self._show_msg(QMessageBox.Question, "清理离职表", msg,
+                               QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             self.log.setText("已取消清理。")
             return
 
         self.setEnabled(False)
         QApplication.processEvents()
+
+        fix_errors = ""
+        total_deleted = 0
+
         try:
-            ok, msg2 = self.manager.delete_sheets(empty)
-            if ok:
-                self.conn.save_active()
+            for wb in targets:
+                sh_list = grouped.get(wb.Name, [])
+                if not sh_list:
+                    continue
+                ok, msg2 = self.manager.delete_sheets(wb=wb, sheet_names=sh_list)
+                if ok:
+                    total_deleted += len(sh_list)
+                    try:
+                        self.conn.app.DisplayAlerts = False
+                        wb.Save()
+                        self.conn.app.DisplayAlerts = True
+                    except Exception:
+                        pass
+                else:
+                    fix_errors += f"[{wb.Name}] {msg2}\n"
         finally:
             self.setEnabled(True)
             self.activateWindow()
             QApplication.processEvents()
 
-        self.log.setText(msg2)
-        if ok:
-            self._show_msg(QMessageBox.Information, "清理离职表", msg2)
-            self.refresh_sheets()
+        if fix_errors:
+            self._show_msg(QMessageBox.Warning, "清理离职表", f"部分清理失败：\n{fix_errors}")
+            self.log.setText("部分清理离职表失败")
+        else:
+            extra = f"（另有 {len(all_headerless)} 个只有日期列的表已跳过）" if all_headerless else ""
+            self._show_msg(QMessageBox.Information, "清理离职表",
+                           f"全部清理完成，共删除了 {total_deleted} 个空表。{extra}")
+            self.log.setText(f"清理离职表：已删除 {total_deleted} 个空表")
+        self.refresh_sheets()
 
     def do_clean_empty(self):
-        items, err = self.manager.clean_empty_columns_all()
-        if err:
-            self._show_msg(QMessageBox.Warning, "清理空列", err)
+        """一键清理所有打开着的打磨类产量表里的空列。
+
+        规则：
+          * 只删第 3~33 行完全没有数据（数字/文字）的列；
+          * “时间/样品”列永不删除；
+          * 整月无数据的表默认跳过，可在确认框里勾选强制清理；
+          * 删完不保存，检查后自己 Ctrl+S；删错就关闭不保存。
+        """
+        import time
+
+        if self.conn.app is None:
+            self._show_msg(QMessageBox.Warning, "提示", "未连接到 WPS，请先打开需要检查的表格。")
             return
-        if not items:
-            self._show_msg(QMessageBox.Information, "清理空列", "没有 34 行为 0 的型号列，无需清理。")
+
+        try:
+            all_wbs = self._all_workbooks()
+        except Exception as e:
+            self._show_msg(QMessageBox.Warning, "提示", f"获取已打开工作簿失败：{e}")
             return
-        grouped = {}
-        for it in items: grouped.setdefault(it["sheet"], []).append(it["name"])
-        lines = []
-        for sheet_name, names in grouped.items():
-            lines.append(f"【{sheet_name}】共 {len(names)} 列")
-            for n in names: lines.append(f"    · {n}")
-            lines.append("")
-        preview = "\n".join(lines)
-        total = len(items)
-        sheet_count = len(grouped)
-        dlg = CleanEmptyDialog(preview, total, sheet_count, parent=self)
-        if dlg.exec() != QDialog.Accepted:
-            self.log.setText("已取消清理。")
+
+        if not all_wbs:
+            self._show_msg(QMessageBox.Information, "提示", "当前没有打开任何工作簿。")
+            return
+
+        # 1) 按文件名 + 表结构挑出打磨类工作簿；跳过的记录原因
+        targets = []
+        skipped = []
+        for wb in all_wbs:
+            try:
+                nm = str(wb.Name)
+            except Exception:
+                continue
+            if not self.manager.is_damo_workbook_name(nm):
+                skipped.append((nm, "文件名不是 干磨/水磨/抛光/喷砂/修帽子/自动打磨"))
+                continue
+
+            found = False
+            err = ""
+            for _ in range(3):
+                try:
+                    for sh in wb.Sheets:
+                        if self.manager.sheet_is_damo_layout(sh):
+                            found = True
+                            break
+                    err = ""
+                    break
+                except Exception as e:
+                    err = str(e)
+                    time.sleep(0.2)
+            if found:
+                targets.append(wb)
+            else:
+                reason = "没有找到打磨表结构（A2=日期、A3~A33=1~31）"
+                if err:
+                    reason += f"，读取报错：{err}"
+                skipped.append((nm, reason))
+
+        if not targets:
+            names_all = []
+            for wb in all_wbs:
+                try:
+                    names_all.append(str(wb.Name))
+                except Exception:
+                    pass
+            self._show_msg(
+                QMessageBox.Warning, "清理空列",
+                "没有找到可清理的打磨类产量表。\n\n"
+                "只处理文件名包含【干磨/水磨/抛光/喷砂/修帽子/自动打磨/打磨】的工作簿，"
+                "并且表里要有“A2=日期、A3~A33=1~31”的结构。\n\n"
+                f"当前打开的工作簿：{'、'.join(names_all) if names_all else '无'}\n\n"
+                "提示：这里只统计当前连接的这一个 WPS 实例；如果还有表没显示，"
+                "请确认它们都开在同一个 WPS 窗口里。"
+            )
             return
 
         self.setEnabled(False)
         QApplication.processEvents()
+
+        all_items = []
+        all_empty_items = []
+        empty_sheets = []
+        empty_col_count = {}
+        errors = []
+        checked_names = []
+
         try:
-            ok, msg2 = self.manager.do_delete_columns_batch(items)
-            if ok:
-                self.conn.save_active()
+            for wb in targets:
+                try:
+                    wn = str(wb.Name)
+                except Exception:
+                    wn = "?"
+                checked_names.append(wn)
+                try:
+                    info, err = self.manager.scan_empty_columns(wb=wb)
+                except Exception as e:
+                    errors.append(f"[{wn}] 检查异常：{e}")
+                    continue
+                if err:
+                    errors.append(f"[{wn}] {err}")
+                    continue
+
+                for it in info["items"]:
+                    it["wb"] = wb
+                    all_items.append(it)
+                for it in info["empty_items"]:
+                    it["wb"] = wb
+                    all_empty_items.append(it)
+                for sn in info["empty_sheets"]:
+                    empty_sheets.append((wn, sn))
+                    empty_col_count[(wn, sn)] = empty_col_count.get((wn, sn), 0) + 1
         finally:
             self.setEnabled(True)
             self.activateWindow()
             QApplication.processEvents()
 
-        self.log.setText(msg2)
-        if not ok:
-            self._show_msg(QMessageBox.Warning, "清理空列", msg2)
-        else:
-            self._show_msg(QMessageBox.Information, "清理空列", msg2)
-            self.refresh_sheets()
+        if errors:
+            self._show_msg(QMessageBox.Warning, "清理空列",
+                           "检查过程中出现错误：\n" + "\n".join(errors))
+            return
+
+        if not all_items and not all_empty_items:
+            lines = [f"已检查 {len(targets)} 个工作簿：{'、'.join(checked_names)}", ""]
+            if skipped:
+                lines.append("已跳过：")
+                for nm, reason in skipped:
+                    lines.append(f"    · {nm}：{reason}")
+            else:
+                lines.append("这些表里没有发现可以清理的空列。")
+            self._show_msg(QMessageBox.Information, "清理空列", "\n".join(lines))
+            self.log.setText("清理空列：没有可清理的空列")
+            return
+
+        # 2) 预览
+        grouped = {}
+        for it in all_items:
+            key = (it["wb"].Name, it["sheet"])
+            grouped.setdefault(key, []).append(it["name"])
+
+        lines = [f"将检查 {len(targets)} 个工作簿：{'、'.join(checked_names)}", ""]
+        if skipped:
+            lines.append("已跳过：")
+            for nm, reason in skipped:
+                lines.append(f"    · {nm}：{reason}")
+            lines.append("")
+
+        for (wb_name, sheet_name), names in grouped.items():
+            lines.append(f"【{wb_name} - {sheet_name}】共 {len(names)} 列")
+            for n in names:
+                lines.append(f"    · {n}")
+            lines.append("")
+
+        if empty_sheets:
+            lines.append("【整月无数据的表（默认不删，可在下面勾选）】")
+            for wn, sn in empty_sheets:
+                lines.append(f"    · {wn} - {sn}（{empty_col_count.get((wn, sn), 0)} 列）")
+            lines.append("")
+
+        preview = "\n".join(lines)
+        sheet_count = len(grouped)
+
+        dlg = CleanEmptyDialog(preview, len(all_items), sheet_count,
+                               len(empty_sheets), len(all_empty_items), parent=self)
+        dlg.setWindowTitle("批量清理空列")
+        if dlg.exec() != QDialog.Accepted:
+            self.log.setText("已取消清理。")
+            return
+
+        items_to_delete = list(all_items)
+        if dlg.include_empty():
+            items_to_delete.extend(all_empty_items)
+
+        if not items_to_delete:
+            self._show_msg(QMessageBox.Information, "清理空列",
+                           "没有勾选任何要删除的列（整月无数据的表默认不删）。")
+            return
+
+        self.setEnabled(False)
+        QApplication.processEvents()
+
+        fail_msgs = []
+        total_deleted = 0
+        touched = []
+        try:
+            for wb in targets:
+                wb_items = [it for it in items_to_delete if it["wb"] is wb]
+                if not wb_items:
+                    continue
+                ok, msg2 = self.manager.do_delete_columns_batch(wb=wb, items=wb_items)
+                if ok:
+                    total_deleted += len(wb_items)
+                    touched.append(wb)
+                else:
+                    fail_msgs.append(f"[{wb.Name}] {msg2}")
+        finally:
+            try:
+                self.conn.app.ScreenUpdating = True
+                self.conn.app.DisplayAlerts = True
+                self.conn.app.Calculation = -4105
+            except Exception:
+                pass
+            self.setEnabled(True)
+            self.activateWindow()
+            QApplication.processEvents()
+
+        try:
+            self.manager._model_cache.clear()
+        except Exception:
+            pass
+
+        # ★ 关掉“自动保存类”的后台动作（自动填单价等），保证删完不会偷偷保存
+        if touched:
+            self._no_autosave = True
+            self._unsaved_clean_wbs = list(touched)
+
+        self.refresh_sheets()
+
+        if fail_msgs:
+            self._show_msg(QMessageBox.Warning, "清理空列",
+                           "部分清理失败：\n" + "\n".join(fail_msgs))
+            self.log.setText("部分清理空列失败（未保存）")
+            return
+
+        self.log.setText(
+            f"清理空列：已删除 {total_deleted} 个空列（未保存）。\n"
+            f"检查过：{'、'.join(checked_names)}\n"
+            + (f"已跳过：{'、'.join(n for n, _ in skipped)}" if skipped else "")
+        )
+        more = ""
+        if skipped:
+            more = "\n已跳过（不是打磨表）：" + "、".join(n for n, _ in skipped)
+        self._show_msg(
+            QMessageBox.Information,
+            "清理空列完成（未保存）",
+            f"已删除 {total_deleted} 个空列，涉及 {len(set(k[1] for k in grouped))} 个 sheet、"
+            f"{len(touched)} 个工作簿。\n"
+            f"检查范围：{'、'.join(checked_names)}{more}\n"
+            f"（如果少了某些表，请把它们合到同一个 WPS 窗口里再试）\n\n"
+            "★ 本次没有自动保存文件，后台的“自动填单价”也已暂停。\n"
+            "请在 WPS 里检查，确认没问题后自己按 Ctrl+S 保存；\n"
+            "如果删错了，直接关闭文件并选择“不保存”，数据就还在。"
+        )
 
     def do_make_summary(self):
         wb_name = self.conn.get_workbook_name()
@@ -2550,6 +3280,18 @@ class MainWindow(QWidget):
         lst.setSelectionMode(QListWidget.MultiSelection)
         for name in names: lst.addItem(QListWidgetItem(name))
         layout.addWidget(lst)
+        lbl_count = QLabel("已选 0 人")
+        lbl_count.setStyleSheet("color: #0078D7;")
+        layout.addWidget(lbl_count)
+
+        def _update_person_count():
+            try:
+                lbl_count.setText(f"已选 {len(lst.selectedItems())} 人（共 {lst.count()} 人）")
+            except Exception:
+                pass
+
+        lst.itemSelectionChanged.connect(_update_person_count)
+        _update_person_count()
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         btns.accepted.connect(dlg.accept)
         btns.rejected.connect(dlg.reject)
@@ -2614,6 +3356,28 @@ class MainWindow(QWidget):
                 self._show_msg(QMessageBox.Warning, "失败", msg)
 
     def closeEvent(self, event):
+        if getattr(self, "_no_autosave", False):
+            reply = self._show_msg(
+                QMessageBox.Question, "退出程序",
+                "刚才“清理空列”的修改还没有保存。\n退出前要保存吗？\n\n"
+                "选“否”= 不保存，表格会回到清理前的样子。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply == QMessageBox.Yes:
+                wbs = list(getattr(self, "_unsaved_clean_wbs", []) or [])
+                if not wbs:
+                    try:
+                        wb = self.conn.get_active_workbook()
+                        if wb is not None:
+                            wbs = [wb]
+                    except Exception:
+                        wbs = []
+                for wb in wbs:
+                    try:
+                        wb.Save()
+                    except Exception as e:
+                        print("保存失败:", e)
+                self._no_autosave = False
+                self._unsaved_clean_wbs = []
         if self.batch_mode:
             reply = self._show_msg(QMessageBox.Question, "退出程序",
                                    "当前处于批量录入模式，你确定要退出吗？\n已录入的数据会自动保存。",
@@ -2626,10 +3390,11 @@ class MainWindow(QWidget):
             self.timer.stop()
         except Exception:
             pass
-        try:
-            self.conn.save_active()
-        except Exception:
-            pass
+        if not getattr(self, "_no_autosave", False):
+            try:
+                self.conn.save_active()
+            except Exception:
+                pass
         try:
             self.conn.wb = None
         except Exception:
